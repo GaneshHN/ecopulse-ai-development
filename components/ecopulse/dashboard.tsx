@@ -37,7 +37,11 @@ export default function EcoPulseDashboard() {
   const [coords, setCoords] = useState({ latitude: 37.7749, longitude: -122.4194 })
   const [location, setLocation] = useState('San Francisco, CA')
   const [locating, setLocating] = useState(false)
+  const [locationNotice, setLocationNotice] = useState('')
   const locationRequest = useRef(0)
+  const locationModeRef = useRef<'manual' | 'current'>('manual')
+  const lastFixRef = useRef<{ latitude: number; longitude: number } | null>(null)
+  const watchIdRef = useRef<number | null>(null)
   const [mobileNav, setMobileNav] = useState(false)
   const [locationMenu, setLocationMenu] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -52,6 +56,16 @@ export default function EcoPulseDashboard() {
   const [indoorAdvice, setIndoorAdvice] = useState('')
   const { data, error, isLoading, mutate } = useSWR<AirData>(`/api/environment?latitude=${coords.latitude}&longitude=${coords.longitude}&location=${encodeURIComponent(location)}`, fetcher, { refreshInterval: 15 * 60 * 1000, revalidateOnFocus: false })
 
+  const clearLocationWatch = () => {
+    if (watchIdRef.current !== null && 'geolocation' in navigator) navigator.geolocation.clearWatch(watchIdRef.current)
+    watchIdRef.current = null
+  }
+  const locationErrorText = (geoError?: GeolocationPositionError) => {
+    if (!geoError) return 'Location is not available on this device.'
+    if (geoError.code === 1) return 'Location permission denied. Allow location access to show your area.'
+    if (geoError.code === 2) return 'Your location is unavailable right now.'
+    return 'Location detection timed out. Please try again.'
+  }
   const resolvePlaceName = async (latitude: number, longitude: number) => {
     try {
       const response = await fetch(`/api/location?latitude=${latitude}&longitude=${longitude}`)
@@ -60,14 +74,49 @@ export default function EcoPulseDashboard() {
       return typeof body.label === 'string' && body.label.trim() ? body.label.trim() : null
     } catch { return null }
   }
-  const applyCurrentCoords = async (latitude: number, longitude: number) => {
+  const updateCurrentLocation = async (latitude: number, longitude: number) => {
     const request = ++locationRequest.current
-    setCoords({ latitude, longitude })
     setLocating(true)
     const placeName = await resolvePlaceName(latitude, longitude)
     if (request !== locationRequest.current) return
+    setCoords({ latitude, longitude })
     setLocation(placeName || 'Your current location')
     setLocating(false)
+  }
+  const startCurrentLocation = (announceError: boolean, fresh = false) => {
+    setLocationNotice('')
+    if (!('geolocation' in navigator)) {
+      setLocating(false)
+      if (announceError) setLocationNotice(locationErrorText())
+      return
+    }
+    clearLocationWatch()
+    lastFixRef.current = null
+    locationModeRef.current = 'current'
+    setLocating(true)
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (position) => {
+        if (locationModeRef.current !== 'current') return
+        const { latitude, longitude } = position.coords
+        const previous = lastFixRef.current
+        if (previous && Math.abs(previous.latitude - latitude) < 0.0005 && Math.abs(previous.longitude - longitude) < 0.0005) return
+        lastFixRef.current = { latitude, longitude }
+        void updateCurrentLocation(latitude, longitude)
+      },
+      (geoError) => {
+        if (locationModeRef.current !== 'current') return
+        setLocating(false)
+        if (geoError.code === 1 || announceError) {
+          clearLocationWatch()
+          locationModeRef.current = 'manual'
+        }
+        if (announceError) {
+          setLocationNotice(locationErrorText(geoError))
+          setLocationMenu(true)
+        }
+      },
+      { enableHighAccuracy: false, timeout: 15000, maximumAge: fresh ? 0 : 60000 },
+    )
   }
 
   useEffect(() => {
@@ -84,10 +133,14 @@ export default function EcoPulseDashboard() {
         setChecked(restored[todayKey] || [])
       }
     } catch { setChecked([]) }
-    if ('geolocation' in navigator) {
-      navigator.geolocation.getCurrentPosition((position) => {
-        void applyCurrentCoords(position.coords.latitude, position.coords.longitude)
-      }, () => {}, { timeout: 5000, maximumAge: 30 * 60 * 1000 })
+    startCurrentLocation(false)
+    const refreshOnReturn = () => {
+      if (document.visibilityState === 'visible' && locationModeRef.current === 'current') startCurrentLocation(false, true)
+    }
+    document.addEventListener('visibilitychange', refreshOnReturn)
+    return () => {
+      document.removeEventListener('visibilitychange', refreshOnReturn)
+      clearLocationWatch()
     }
   }, [])
 
@@ -114,18 +167,26 @@ export default function EcoPulseDashboard() {
   const locationLabel = locating ? 'Finding your area…' : location
   const selectLocation = (nextLocation: string, latitude: number, longitude: number) => {
     locationRequest.current += 1
+    clearLocationWatch()
+    locationModeRef.current = 'manual'
+    lastFixRef.current = null
     setLocating(false)
+    setLocationNotice('')
     setLocation(nextLocation)
     setCoords({ latitude, longitude })
     setLocationMenu(false)
   }
   const useCurrentLocation = () => {
-    if (!navigator.geolocation) return
+    if (!('geolocation' in navigator)) {
+      setLocationNotice(locationErrorText())
+      return
+    }
     setLocationMenu(false)
-    setLocating(true)
-    navigator.geolocation.getCurrentPosition((position) => {
-      void applyCurrentCoords(position.coords.latitude, position.coords.longitude)
-    }, () => setLocating(false), { timeout: 8000, maximumAge: 30 * 60 * 1000 })
+    startCurrentLocation(true, true)
+  }
+  const refreshEnvironment = () => {
+    if (locationModeRef.current === 'current') startCurrentLocation(false, true)
+    void mutate()
   }
   const toggleHabit = (id: string) => {
     const next = checked.includes(id) ? checked.filter((item) => item !== id) : [...checked, id]
@@ -182,9 +243,9 @@ export default function EcoPulseDashboard() {
         </div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /> <strong>{section}</strong></div><div className="topbar-right"><div className="location-wrap"><button className="location-pill" aria-expanded={locationMenu} onClick={() => setLocationMenu(!locationMenu)}><MapPin size={14} /><span aria-live="polite">{locationLabel}</span><ChevronDown size={13} /></button>{locationMenu && <div className="location-menu"><span className="section-kicker">CHOOSE A LOCATION</span><button onClick={useCurrentLocation}><MapPin size={13} /> Use current location</button><button onClick={() => selectLocation('San Francisco, CA', 37.7749, -122.4194)}>San Francisco, CA</button><button onClick={() => selectLocation('New York, NY', 40.7128, -74.006)}>New York, NY</button><button onClick={() => selectLocation('London, UK', 51.5072, -0.1276)}>London, UK</button></div>}</div><button className="icon-button" aria-label="Open settings" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button></div></header>
+        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /> <strong>{section}</strong></div><div className="topbar-right"><div className="location-wrap"><button className="location-pill" aria-expanded={locationMenu} aria-busy={locating} onClick={() => setLocationMenu(!locationMenu)}><MapPin size={14} /><span aria-live="polite">{locationLabel}</span><ChevronDown size={13} /></button>{locationMenu && <div className="location-menu"><span className="section-kicker">CHOOSE A LOCATION</span>{locationNotice && <span className="location-notice" role="status">{locationNotice}</span>}<button onClick={useCurrentLocation}><MapPin size={13} /> Use current location</button><button onClick={() => selectLocation('San Francisco, CA', 37.7749, -122.4194)}>San Francisco, CA</button><button onClick={() => selectLocation('New York, NY', 40.7128, -74.006)}>New York, NY</button><button onClick={() => selectLocation('London, UK', 51.5072, -0.1276)}>London, UK</button></div>}</div><button className="icon-button" aria-label="Open settings" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button></div></header>
         <div className="page-wrap">
-          {section === 'Overview' && <Overview air={air} quality={quality} loading={isLoading} error={!!error} refresh={() => mutate()} onNavigate={setSection} checked={checked} onToggle={toggleHabit} progress={progress} savings={savings} onAsk={askAssistant} reply={reply} chatHistory={chatHistory} message={message} setMessage={setMessage} chatLoading={chatLoading} />}
+          {section === 'Overview' && <Overview air={air} quality={quality} loading={isLoading} error={!!error} refresh={refreshEnvironment} onNavigate={setSection} checked={checked} onToggle={toggleHabit} progress={progress} savings={savings} onAsk={askAssistant} reply={reply} chatHistory={chatHistory} message={message} setMessage={setMessage} chatLoading={chatLoading} />}
           {section === 'Daily plan' && <DailyPlan air={air} quality={quality} />}
           {section === 'Indoor air' && <IndoorAir indoor={indoor} setIndoor={setIndoor} advice={indoorAdvice} generate={generateIndoorAdvice} air={air} quality={quality} />}
           {section === 'Carbon impact' && <CarbonCalculator />}
