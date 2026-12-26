@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import useSWR from 'swr'
 import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bike, Check, CheckCircle2,
@@ -36,6 +36,8 @@ export default function EcoPulseDashboard() {
   const [section, setSection] = useState<Section>('Overview')
   const [coords, setCoords] = useState({ latitude: 37.7749, longitude: -122.4194 })
   const [location, setLocation] = useState('San Francisco, CA')
+  const [locating, setLocating] = useState(false)
+  const locationRequest = useRef(0)
   const [mobileNav, setMobileNav] = useState(false)
   const [locationMenu, setLocationMenu] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -49,6 +51,24 @@ export default function EcoPulseDashboard() {
   const [indoor, setIndoor] = useState({ room: 'Bedroom', occupants: '2', ventilation: 'Windows available', cooking: 'Electric', pets: false, purifier: false, pm: '' })
   const [indoorAdvice, setIndoorAdvice] = useState('')
   const { data, error, isLoading, mutate } = useSWR<AirData>(`/api/environment?latitude=${coords.latitude}&longitude=${coords.longitude}&location=${encodeURIComponent(location)}`, fetcher, { refreshInterval: 15 * 60 * 1000, revalidateOnFocus: false })
+
+  const resolvePlaceName = async (latitude: number, longitude: number) => {
+    try {
+      const response = await fetch(`/api/location?latitude=${latitude}&longitude=${longitude}`)
+      if (!response.ok) return null
+      const body = await response.json()
+      return typeof body.label === 'string' && body.label.trim() ? body.label.trim() : null
+    } catch { return null }
+  }
+  const applyCurrentCoords = async (latitude: number, longitude: number) => {
+    const request = ++locationRequest.current
+    setCoords({ latitude, longitude })
+    setLocating(true)
+    const placeName = await resolvePlaceName(latitude, longitude)
+    if (request !== locationRequest.current) return
+    setLocation(placeName || 'Your current location')
+    setLocating(false)
+  }
 
   useEffect(() => {
     try {
@@ -66,13 +86,12 @@ export default function EcoPulseDashboard() {
     } catch { setChecked([]) }
     if ('geolocation' in navigator) {
       navigator.geolocation.getCurrentPosition((position) => {
-        setCoords({ latitude: position.coords.latitude, longitude: position.coords.longitude })
-        setLocation('Your current location')
+        void applyCurrentCoords(position.coords.latitude, position.coords.longitude)
       }, () => {}, { timeout: 5000, maximumAge: 30 * 60 * 1000 })
     }
   }, [])
 
-  const air = data || initialAir
+  const air = { ...(data || initialAir), location }
   const quality = qualityLabel(air.aqi)
   const progress = Math.round((checked.length / habits.length) * 100)
   const week = useMemo(() => Array.from({ length: 7 }, (_, index) => {
@@ -92,14 +111,21 @@ export default function EcoPulseDashboard() {
   const impactFactors = { walk: 0.8, lights: 0.2, plant: 1.5 }
   const cumulativeSavings = Object.values(history).flat().reduce((total, id) => total + (impactFactors[id as keyof typeof impactFactors] || 0), 0)
   const savings = useMemo(() => checked.reduce((total, id) => total + (impactFactors[id as keyof typeof impactFactors] || 0), 0), [checked])
+  const locationLabel = locating ? 'Finding your area…' : location
   const selectLocation = (nextLocation: string, latitude: number, longitude: number) => {
+    locationRequest.current += 1
+    setLocating(false)
     setLocation(nextLocation)
     setCoords({ latitude, longitude })
     setLocationMenu(false)
   }
   const useCurrentLocation = () => {
     if (!navigator.geolocation) return
-    navigator.geolocation.getCurrentPosition((position) => selectLocation('Your current location', position.coords.latitude, position.coords.longitude), () => setLocationMenu(false), { timeout: 8000, maximumAge: 30 * 60 * 1000 })
+    setLocationMenu(false)
+    setLocating(true)
+    navigator.geolocation.getCurrentPosition((position) => {
+      void applyCurrentCoords(position.coords.latitude, position.coords.longitude)
+    }, () => setLocating(false), { timeout: 8000, maximumAge: 30 * 60 * 1000 })
   }
   const toggleHabit = (id: string) => {
     const next = checked.includes(id) ? checked.filter((item) => item !== id) : [...checked, id]
@@ -156,7 +182,7 @@ export default function EcoPulseDashboard() {
         </div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /> <strong>{section}</strong></div><div className="topbar-right"><div className="location-wrap"><button className="location-pill" aria-expanded={locationMenu} onClick={() => setLocationMenu(!locationMenu)}><MapPin size={14} /><span>{location}</span><ChevronDown size={13} /></button>{locationMenu && <div className="location-menu"><span className="section-kicker">CHOOSE A LOCATION</span><button onClick={useCurrentLocation}><MapPin size={13} /> Use current location</button><button onClick={() => selectLocation('San Francisco, CA', 37.7749, -122.4194)}>San Francisco, CA</button><button onClick={() => selectLocation('New York, NY', 40.7128, -74.006)}>New York, NY</button><button onClick={() => selectLocation('London, UK', 51.5072, -0.1276)}>London, UK</button></div>}</div><button className="icon-button" aria-label="Open settings" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button></div></header>
+        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /> <strong>{section}</strong></div><div className="topbar-right"><div className="location-wrap"><button className="location-pill" aria-expanded={locationMenu} onClick={() => setLocationMenu(!locationMenu)}><MapPin size={14} /><span aria-live="polite">{locationLabel}</span><ChevronDown size={13} /></button>{locationMenu && <div className="location-menu"><span className="section-kicker">CHOOSE A LOCATION</span><button onClick={useCurrentLocation}><MapPin size={13} /> Use current location</button><button onClick={() => selectLocation('San Francisco, CA', 37.7749, -122.4194)}>San Francisco, CA</button><button onClick={() => selectLocation('New York, NY', 40.7128, -74.006)}>New York, NY</button><button onClick={() => selectLocation('London, UK', 51.5072, -0.1276)}>London, UK</button></div>}</div><button className="icon-button" aria-label="Open settings" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button></div></header>
         <div className="page-wrap">
           {section === 'Overview' && <Overview air={air} quality={quality} loading={isLoading} error={!!error} refresh={() => mutate()} onNavigate={setSection} checked={checked} onToggle={toggleHabit} progress={progress} savings={savings} onAsk={askAssistant} reply={reply} chatHistory={chatHistory} message={message} setMessage={setMessage} chatLoading={chatLoading} />}
           {section === 'Daily plan' && <DailyPlan air={air} quality={quality} />}
@@ -167,7 +193,7 @@ export default function EcoPulseDashboard() {
           <footer className="footer-note"><ShieldCheck size={13} /> Your environmental readings come from Open-Meteo. Estimates are indicative, not a personal carbon audit.</footer>
         </div>
       </main>
-      {settingsOpen && <div className="settings-overlay" onClick={() => setSettingsOpen(false)}><section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" onClick={(event) => event.stopPropagation()}><div className="settings-modal-head"><div><span className="section-kicker">YOUR WORKSPACE</span><h2 id="settings-title">Settings & privacy</h2></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={16} /></button></div><div className="settings-profile"><div className="avatar">J</div><div><strong>Jordan Lee</strong><span>Personal account</span></div></div><div className="settings-row"><div><strong>Location</strong><span>{location}</span></div><button className="text-link" onClick={() => { setSettingsOpen(false); setLocationMenu(true) }}>Change <ArrowRight size={13} /></button></div><div className="settings-row"><div><strong>Outdoor data</strong><span>Open-Meteo · refreshes every 15 minutes</span></div><ShieldCheck size={16} /></div><div className="settings-row"><div><strong>Habit privacy</strong><span>Saved in this browser only; not synced to an account.</span></div></div><button className="button-primary settings-action" onClick={() => { setSection('Indoor air'); setSettingsOpen(false) }}>Indoor air preferences <ArrowRight size={14} /></button></section></div>}
+      {settingsOpen && <div className="settings-overlay" onClick={() => setSettingsOpen(false)}><section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" onClick={(event) => event.stopPropagation()}><div className="settings-modal-head"><div><span className="section-kicker">YOUR WORKSPACE</span><h2 id="settings-title">Settings & privacy</h2></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={16} /></button></div><div className="settings-profile"><div className="avatar">J</div><div><strong>Jordan Lee</strong><span>Personal account</span></div></div><div className="settings-row"><div><strong>Location</strong><span>{locationLabel}</span></div><button className="text-link" onClick={() => { setSettingsOpen(false); setLocationMenu(true) }}>Change <ArrowRight size={13} /></button></div><div className="settings-row"><div><strong>Outdoor data</strong><span>Open-Meteo · refreshes every 15 minutes</span></div><ShieldCheck size={16} /></div><div className="settings-row"><div><strong>Habit privacy</strong><span>Saved in this browser only; not synced to an account.</span></div></div><button className="button-primary settings-action" onClick={() => { setSection('Indoor air'); setSettingsOpen(false) }}>Indoor air preferences <ArrowRight size={14} /></button></section></div>}
     </div>
   )
 }
